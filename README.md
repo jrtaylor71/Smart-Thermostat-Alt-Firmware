@@ -139,7 +139,13 @@ Press and hold the boot button for more than 10 seconds while the thermostat is 
 
 ## 📄 License
 
-This project is released under the GNU General Public License v3.0. Free to use, modify, and distribute.
+This project is licensed for **noncommercial use only**, under these terms:
+
+- **Software** (firmware, Home Assistant integration and dashboard card, scripts, and 3D case scripts): [PolyForm Noncommercial License 1.0.0](LICENSE).
+- **Documentation**: [Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International](LICENSE-HARDWARE-AND-DOCUMENTATION).
+- **PCB hardware design** in `smart-thermostat-pcb/`, by Stefan Meisner: remains under the [GNU General Public License v3.0](smart-thermostat-pcb/LICENSE) of the [original project](https://github.com/smeisner/smart-thermostat).
+
+Third-party libraries keep their own licenses. Previously distributed versions remain subject to the licenses that applied when they were distributed.
 
 ## 🤝 Contributing
 

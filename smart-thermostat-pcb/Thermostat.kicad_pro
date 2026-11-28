@@ -578,7 +578,7 @@
       },
       {
         "netclass": "Pwr-",
-        "pattern": "O{slash}B"
+        "pattern": "slash"
       },
       {
         "netclass": "Pwr-",

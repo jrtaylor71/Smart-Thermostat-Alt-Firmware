@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: CC-BY-NC-SA-4.0 -->
 # Changelog
 
 All notable firmware changes are documented in this file.
@@ -12,9 +13,42 @@ All notable firmware changes are documented in this file.
 - When in doubt, use the smallest possible version bump and default to incrementing the last three digits.
 - Do not change `sw_version`, changelog version headers, or release labels unless the user has approved that specific version change.
 
+## [Unreleased]
+
+## [2.0.001] - 2026-11-27
+- First release of the 2.0 native Home Assistant integration; includes all 2.0.000 development changes below.
+- Fixed the room temperature offset: raw Celsius readings are now smoothed before the offset and unit conversion are applied, so offset or unit changes take effect immediately and are not blended into the filter.
+- Removed the fabricated 72° startup temperature; the room temperature stays unavailable until the first valid sensor reading.
+- Added a 30-second sustained-demand delay before temperature-driven heating or cooling starts in Heat, Cool, and Auto, so brief drafts do not start a cycle. Stops, safety shutdowns, and humidity-driven cooling remain immediate.
+- Prefixed organized firmware file names with `esp32-s3-`.
+
+## [2.0.000] - Development (not released separately)
+- Started native Home Assistant integration (local JSON API, mDNS discovery, and custom integration) as an alternative to MQTT.
+- Added a token-protected local API (`/api/v1`) with live Server-Sent Events updates and `_esp32thermostat._tcp` mDNS discovery, disabled by default and controlled from the web settings page or the touch screen (System Info > HA API).
+- Added the `esp32_thermostat` Home Assistant custom integration (HACS-installable) with climate, sensor, switch, number, and button entities plus schedule services.
+- Exposed HVAC hardware, backup heat, hydronic, EU humidity, shower mode, sensor offsets, temperature unit, region, and time zone settings through the local API and Home Assistant, with conflicting relay combinations rejected instead of silently changed.
+- Added Heat, Cool and Auto setpoint entities to Home Assistant and the card, so every mode's setpoint can be changed regardless of the active mode.
+- Fixed the temperature offset being labeled °F on the web page while stored in °C; the offset is now shown and entered in the thermostat's unit on the web page and in Home Assistant.
+- Changing the temperature unit through the local API now converts setpoints, schedule temperatures, and temperature-difference settings to the new unit.
+- Added outdoor weather sensors to the Home Assistant integration and a bundled `custom:esp32-thermostat-card` dashboard card with a temperature dial, mode/fan/shower controls, live status, schedule status/resume, and a weekly schedule editor.
+- Automatically registers the bundled Lovelace card as a dashboard resource in storage mode, updating existing entries on integration upgrades.
+- Unified mode, fan, setpoint, schedule, and shower-mode changes from touch, web, MQTT, and the local API through shared control functions.
+- Fixed setpoint limits so Celsius uses 10–35 °C instead of the Fahrenheit 50–95 range.
+- Fixed MQTT schedule edits comparing the wrong day index, MQTT fan mode not being validated, and schedule resume not restoring scheduled temperatures.
+- Changed the web `/control` endpoint to validate modes and apply changes on the main loop.
+- Reduced home-page memory usage by avoiding a second page copy and serving shared CSS and JavaScript separately.
+- Redacted WiFi and MQTT passwords from startup logs and the OpenWeatherMap API key from serial output.
+- Added repository-owned tests for the local API, Home Assistant config flow/entities/services, and dashboard card; run them in CI with Hassfest and HACS validation.
+- Documented the local API v1 contract, authentication, settings, schedule, and network security requirements.
+
+## [1.5.010] - 2026-11-14
+- Added a pinned startup diagnostic summary and persistent current and previous boot logs with one-time filesystem initialization.
+- Limited debug log copies to the most recent 8 KB and added home-page allocation diagnostics to investigate memory pressure.
+
 ## [1.5.009] - 2026-11-14
 - Removed competing display-driver backlight PWM attachments so the application's existing PWM control retains ownership across all supported panel types.
 - Corrected the backlight ownership conflict that could leave the screen lit with stale values during display sleep, while preserving light-sensor dimming and brightness settings.
+- Limited temperature background clearing to the area above the heating, cooling, and fan badges to prevent clipping, and ensured badges redraw on full display refreshes.
 
 ## [1.5.008] - 2026-07-23
 - Split fan relay requirement into separate settings for heating and cooling.

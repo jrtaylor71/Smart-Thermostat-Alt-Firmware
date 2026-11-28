@@ -1,4 +1,5 @@
 /* 
+ * SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
  * Firmware Implementation
  * Copyright (c) 2025 Jonn Taylor (jrtaylor@taylordatacom.com)
  * 
@@ -10,24 +11,15 @@
  * - Web-based configuration interface
  * - Professional dual-core architecture for ESP32-S3
  *
- * ESP32-S3 Simple Thermostat Firmware is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
- *
- * ESP32-S3 Simple Thermostat Firmware is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- * GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ * Licensed under the PolyForm Noncommercial License 1.0.0.
+ * See LICENSE in the project root for the full license text.
  */
 
 
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 #include <Preferences.h>
+#include <SPIFFS.h>
 #include <esp_netif.h>
 #include <Wire.h>
 #include <Adafruit_AHTX0.h>
@@ -39,6 +31,10 @@
 #include <HTTPClient.h>
 #include <PubSubClient.h> // Include the MQTT library
 #include <esp_task_wdt.h> // Watchdog reset API used in main loop
+#include <esp_system.h>
+#include <atomic>
+#include <memory>
+#include <utility>
 #include <time.h>
 #include <ArduinoJson.h> // Include the ArduinoJson library
 #include <OneWire.h>
@@ -59,7 +55,7 @@
 #include "SettingsUI.h"
 
 // Version control information
-const String sw_version = "1.5.009";
+const String sw_version = "2.0.001";
 const String build_date = __DATE__;  // Compile date
 const String build_time = __TIME__;  // Compile time
 String version_info = sw_version + " (" + build_date + " " + build_time + ")";
@@ -365,7 +361,7 @@ bool ds18b20ReturnSensorPresent = false;
 
 // Function prototypes
 void setupWiFi();
-void controlRelays(float currentTemp);
+void controlRelays(float currentTemp, bool freshRoomSample = false);
 void handleWebRequests();
 void updateDisplay(float currentTemp, float currentHumidity);
 void saveSettings();
@@ -403,7 +399,6 @@ void loadScheduleSettings();
 String getCurrentPeriod();
 int getCurrentDayOfWeek();
 void setBrightness(int brightness);
-float getCalibratedTemperature(float rawTemp);
 float getCalibratedHumidity(float rawHumidity);
 void checkDisplaySleep();
 void wakeDisplay();
@@ -419,8 +414,8 @@ void buzzerBeep(int duration = 125);
 void buzzerStartupTone();
 void publishHomeAssistantDiscovery();
 void turnOffAllRelays();
-void activateHeating();
-void activateCooling();
+void activateHeating(float currentTemp);
+void activateCooling(float currentTemp);
 void handleFanControl();
 void enforceBackupHeatRelayConflicts();
 void enforceEUHumidityRelayConflicts();
@@ -463,8 +458,7 @@ struct DisplayIndicators {
 
 uint16_t calibrationData[5] = { 300, 3700, 300, 3700, 7 }; // Example calibration data
 
-float currentTemp = 0.0;
-float currentHumidity = 0.0;
+float currentHumidity = NAN;
 bool isUpperCaseKeyboard = true;
 float previousTemp = 0.0;
 float previousHumidity = 0.0;
@@ -491,11 +485,24 @@ String mqttLastFanMode = "";
 String mqttLastAction = "";
 
 // Temperature and humidity filtering (exponential moving average)
-float filteredTemp = 0.0;              // EMA-filtered temperature
-float filteredHumidity = 0.0;          // EMA-filtered humidity
+static std::atomic<float> filteredRawTempC{NAN};
 const float tempEMAAlpha = 0.1;        // Temperature smoothing factor (0.1 = 10% new, 90% previous)
 const float humidityEMAAlpha = 0.15;   // Humidity smoothing factor (0.15 = 15% new, 85% previous)
-bool firstSensorReading = true;        // Flag to initialize filters on first read
+
+float currentRoomTemperature() {
+    const float calibratedC = filteredRawTempC.load() + tempOffset;
+    return useFahrenheit ? calibratedC * 1.8f + 32.0f : calibratedC;
+}
+
+static bool updateRoomReadings(float rawTempC, float rawHumidity) {
+    if (!isfinite(rawTempC) || !isfinite(rawHumidity)) return false;
+    const float priorC = filteredRawTempC.load();
+    filteredRawTempC.store(isnan(priorC) ? rawTempC : priorC + tempEMAAlpha * (rawTempC - priorC));
+    const float humidity = getCalibratedHumidity(rawHumidity);
+    currentHumidity = isnan(currentHumidity) ? humidity
+        : currentHumidity + humidityEMAAlpha * (humidity - currentHumidity);
+    return true;
+}
 
 // OTA progress tracking (server-side fallback)
 volatile size_t otaBytesWritten = 0;      // Bytes written so far during current OTA
@@ -516,13 +523,12 @@ void sensorTaskFunction(void *parameter) {
     const unsigned long SENSOR_ERROR_COOLDOWN = 30000; // 30 second cooldown between reinits
     
     for (;;) {
-        // Read sensor every 60 seconds to minimize processing load
         float tempReading, humidityReading, pressureReading;
         
         // Try to read sensor using abstraction layer
         bool readSuccess = readTemperatureHumidity(tempReading, humidityReading, pressureReading);
         
-        if (!readSuccess) {
+        if (!readSuccess || !updateRoomReadings(tempReading, humidityReading)) {
             debugLog("[SENSOR] Read failed!\n");
             
             // Try to reinitialize if cooldown has passed
@@ -540,33 +546,8 @@ void sensorTaskFunction(void *parameter) {
             continue;
         }
         
-        // Apply calibration offsets
-        float calibratedTemp = getCalibratedTemperature(tempReading);
-        float calibratedHumidity = getCalibratedHumidity(humidityReading);
-        
-        float newTemp = useFahrenheit ? (calibratedTemp * 9.0 / 5.0 + 32.0) : calibratedTemp;
-        float newHumidity = calibratedHumidity;
-        
-        // Update globals if valid
-        if (!isnan(newTemp) && !isnan(newHumidity)) {
-            // Apply exponential moving average filtering for smoother readings
-            if (firstSensorReading) {
-                filteredTemp = newTemp;
-                filteredHumidity = newHumidity;
-                firstSensorReading = false;
-            } else {
-                // EMA filter: smoothed_value = alpha * new_value + (1 - alpha) * previous_value
-                filteredTemp = (tempEMAAlpha * newTemp) + ((1.0 - tempEMAAlpha) * filteredTemp);
-                filteredHumidity = (humidityEMAAlpha * newHumidity) + ((1.0 - humidityEMAAlpha) * filteredHumidity);
-            }
-            
-            currentTemp = filteredTemp;
-            currentHumidity = filteredHumidity;
-            
-            // Update pressure if BME280/BME680 sensor and valid reading
-            if ((activeSensor == SENSOR_BME280 || activeSensor == SENSOR_BME680) && !isnan(pressureReading)) {
-                currentPressure = pressureReading;
-            }
+        if ((activeSensor == SENSOR_BME280 || activeSensor == SENSOR_BME680) && !isnan(pressureReading)) {
+            currentPressure = pressureReading;
         }
         
         // Read DS18B20 hydronic temperature sensors if present
@@ -596,7 +577,7 @@ void sensorTaskFunction(void *parameter) {
         }
         
         // Control HVAC relays
-        controlRelays(currentTemp);
+        controlRelays(currentRoomTemperature(), true);
         sensorTaskLastAlive = millis(); // Heartbeat: sensor task is alive
         
         // 5 second delay for responsive control while minimizing CPU load
@@ -1063,7 +1044,7 @@ void applySchedule(int dayOfWeek, bool isDayPeriod) {
     }
     
     // Update TFT display to show new scheduled temperature
-    updateDisplay(currentTemp, currentHumidity);
+    updateDisplay(currentRoomTemperature(), currentHumidity);
     
     // Request display update for LED indicators
     setDisplayUpdateFlag();
@@ -1205,10 +1186,66 @@ void loadScheduleSettings() {
 // DEBUG LOG BUFFER - For web-based serial output viewing
 // =============================================================================
 const int DEBUG_BUFFER_SIZE = 65536;  // 64KB circular buffer for more history
+const int MAX_DEBUG_LOG_BYTES = 8192;
 char debugBuffer[DEBUG_BUFFER_SIZE];
 int debugBufferIndex = 0;
 bool debugBufferWrapped = false;  // Track if buffer has wrapped around
 SemaphoreHandle_t debugBufferMutex = NULL;
+char bootSummary[1536] = "=== Boot diagnostics pending ===\n";
+bool bootLogFilesystemReady = false;
+
+void saveBootLog() {
+    if (!bootLogFilesystemReady) {
+        debugLog("[BOOT LOG] Filesystem unavailable; boot log not saved\n");
+        return;
+    }
+
+    File file = SPIFFS.open("/boot-tmp.log", FILE_WRITE);
+    if (!file) {
+        debugLog("[BOOT LOG] Could not open temporary boot log\n");
+        return;
+    }
+
+    bool haveLock = debugBufferMutex && xSemaphoreTake(debugBufferMutex, portMAX_DELAY) == pdTRUE;
+    size_t count = debugBufferWrapped ? DEBUG_BUFFER_SIZE : debugBufferIndex;
+    size_t start = debugBufferWrapped ? debugBufferIndex : 0;
+    size_t firstLength = min(count, (size_t)DEBUG_BUFFER_SIZE - start);
+    size_t written = file.write((const uint8_t *)debugBuffer + start, firstLength);
+    if (written == firstLength && count > firstLength) {
+        written += file.write((const uint8_t *)debugBuffer, count - firstLength);
+    }
+    if (haveLock) {
+        xSemaphoreGive(debugBufferMutex);
+    }
+    file.flush();
+    file.close();
+
+    if (written != count) {
+        debugLog("[BOOT LOG] Incomplete write; existing logs preserved\n");
+        return;
+    }
+    if (SPIFFS.exists("/boot-current.log")) {
+        if ((SPIFFS.exists("/boot-previous.log") && !SPIFFS.remove("/boot-previous.log")) ||
+            !SPIFFS.rename("/boot-current.log", "/boot-previous.log")) {
+            debugLog("[BOOT LOG] Could not rotate existing boot log\n");
+            return;
+        }
+    }
+    if (!SPIFFS.rename("/boot-tmp.log", "/boot-current.log")) {
+        debugLog("[BOOT LOG] Could not publish boot log; temporary file retained\n");
+        return;
+    }
+    debugLog("[BOOT LOG] Saved %u bytes\n", (unsigned int)written);
+}
+
+String getBootSummary() {
+    bool haveLock = debugBufferMutex && xSemaphoreTake(debugBufferMutex, portMAX_DELAY) == pdTRUE;
+    String result(bootSummary);
+    if (haveLock) {
+        xSemaphoreGive(debugBufferMutex);
+    }
+    return result;
+}
 
 void addToDebugBuffer(const char* message) {
     bool haveLock = false;
@@ -1243,10 +1280,16 @@ String getDebugLog() {
     // Return only valid bytes in chronological order.
     int count = debugBufferWrapped ? DEBUG_BUFFER_SIZE : debugBufferIndex;
     int startIdx = debugBufferWrapped ? debugBufferIndex : 0;
+    bool truncated = count > MAX_DEBUG_LOG_BYTES;
+    if (truncated) {
+        startIdx = (startIdx + count - MAX_DEBUG_LOG_BYTES) % DEBUG_BUFFER_SIZE;
+        count = MAX_DEBUG_LOG_BYTES;
+    }
 
     // When the circular buffer has wrapped, the oldest byte may be in the middle
     // of a log line. Advance to the next newline so the served log starts cleanly.
-    if (debugBufferWrapped && count > 0) {
+    if ((debugBufferWrapped || truncated) && count > 0 &&
+        debugBuffer[(startIdx + DEBUG_BUFFER_SIZE - 1) % DEBUG_BUFFER_SIZE] != '\n') {
         int trim = 0;
         while (trim < count && debugBuffer[(startIdx + trim) % DEBUG_BUFFER_SIZE] != '\n') {
             trim++;
@@ -1280,6 +1323,10 @@ void debugLog(const char* format, ...) {
     Serial.print(buffer);
     addToDebugBuffer(buffer);
 }
+
+// Shared control functions and local Home Assistant API (need the globals above)
+#include "ThermostatControl.h"
+#include "HomeAssistantApi.h"
 
 void setup()
 {
@@ -1323,6 +1370,29 @@ void setup()
         // Add initial message to buffer
         addToDebugBuffer("=== DEBUG BUFFER INITIALIZED ===\n");
     }
+
+    Preferences bootLogPreferences;
+    bool bootLogPreferencesReady = bootLogPreferences.begin("bootlog", false);
+    bool initializeBootLogFilesystem = false;
+    if (bootLogPreferencesReady && !bootLogPreferences.getBool("initAttempted", false)) {
+        initializeBootLogFilesystem = bootLogPreferences.putBool("initAttempted", true) > 0;
+        if (!initializeBootLogFilesystem) {
+            debugLog("[BOOT LOG] Could not record initialization attempt; formatting disabled\n");
+        }
+    } else if (!bootLogPreferencesReady) {
+        debugLog("[BOOT LOG] Preferences unavailable; formatting disabled\n");
+    }
+    bootLogFilesystemReady = SPIFFS.begin(false);
+    if (!bootLogFilesystemReady && initializeBootLogFilesystem) {
+        debugLog("[BOOT LOG] Initializing filesystem for first use\n");
+        if (SPIFFS.format()) {
+            bootLogFilesystemReady = SPIFFS.begin(false);
+        }
+    }
+    if (bootLogPreferencesReady) {
+        bootLogPreferences.end();
+    }
+    debugLog("[BOOT LOG] Filesystem mount: %s\n", bootLogFilesystemReady ? "ready" : "failed (no further automatic formatting)");
 
     // Initialize Preferences
     preferences.begin("thermostat", false);
@@ -1493,6 +1563,7 @@ void setup()
 
     // Initialize web server/routes at boot so services are ready when WiFi appears later
     handleWebRequests();
+    haApiBegin();
     server.begin();
 
     // Initialize MQTT client configuration regardless of initial WiFi state
@@ -1548,37 +1619,22 @@ void setup()
         }
     }
 
-    // Read initial temperature and humidity
-    // Read initial temperature and humidity from AHT20
-    // Get initial sensor reading to initialize temperature and humidity values
     float tempReading, humidityReading, pressureReading;
-    if (readTemperatureHumidity(tempReading, humidityReading, pressureReading)) {
-        float calibratedTemp = getCalibratedTemperature(tempReading);
-        float calibratedHumidity = getCalibratedHumidity(humidityReading);
-        currentTemp = useFahrenheit ? (calibratedTemp * 9.0 / 5.0 + 32.0) : calibratedTemp;
-        currentHumidity = calibratedHumidity;
-        
+    if (readTemperatureHumidity(tempReading, humidityReading, pressureReading) &&
+        updateRoomReadings(tempReading, humidityReading)) {
         // Store pressure if BME280 detected
         if (activeSensor == SENSOR_BME280 && !isnan(pressureReading)) {
             currentPressure = pressureReading;
             debugLog("Initial pressure reading: %.1f hPa\n", currentPressure);
         }
         
-        debugLog("Initial readings - Temp: %.1f, Humidity: %.1f%%\n", currentTemp, currentHumidity);
+        debugLog("Initial readings - Temp: %.1f, Humidity: %.1f%%\n", currentRoomTemperature(), currentHumidity);
     } else {
         debugLog("WARNING: Failed to get initial sensor reading\n");
-        // Use fallback values
-        currentTemp = 72.0;
-        currentHumidity = 50.0;
     }
     
-    // Initialize filters with first reading
-    filteredTemp = currentTemp;
-    filteredHumidity = currentHumidity;
-    firstSensorReading = false;
-
     // Initial display update
-    updateDisplay(currentTemp, currentHumidity);
+    updateDisplay(currentRoomTemperature(), currentHumidity);
 
     // Initialize display sleep timing
     lastInteractionTime = millis();
@@ -1633,6 +1689,7 @@ void setup()
     debugLog("Performing manual OneWire device search...\n");
     uint8_t addr[8];
     int manualDeviceCount = 0;
+    int oneWireResetResults[5] = {-1, -1, -1, -1, -1};
     oneWire->reset_search();
     delay(50);
     
@@ -1642,6 +1699,7 @@ void setup()
         
         // Test reset before each search
         uint8_t resetResult = oneWire->reset();
+        oneWireResetResults[attempt] = resetResult;
         debugLog("    Reset result: %d (should be 1 for device present)\n", resetResult);
         if (resetResult == 0) {
             debugLog("    No devices detected on bus (reset failed)\n");
@@ -1696,6 +1754,40 @@ void setup()
     debugLog("DS18B20 readings: Supply=%.1f°C, Return=%.1f°C\n", tempC, returnTempC);
     ds18b20SensorPresent = (ds18b20Count >= 1) && (tempC != DEVICE_DISCONNECTED_C && tempC != -127.0);
     ds18b20ReturnSensorPresent = (ds18b20Count >= 2) && (returnTempC != DEVICE_DISCONNECTED_C && returnTempC != -127.0);
+
+    char summary[sizeof(bootSummary)];
+    snprintf(summary, sizeof(summary),
+             "=== Boot diagnostics (at sensor initialization) ===\n"
+             "Version: %s; build: %s %s; reset reason: %d\n"
+             "Heap: free=%u, largest=%u, minimum=%u bytes\n"
+             "Display: %s (%dx%d); ambient sensor: %s; initial temperature=%.1f, humidity=%.1f%%\n"
+             "LD2410 detected: %d; WiFi status: %d; MQTT enabled=%d connected=%d; weather source=%d data valid=%d\n"
+             "GPIO%d levels: initial=%d, after OneWire init=%d\n"
+             "OneWire presence: %d (0=present); resets: %d %d %d %d %d (1=present, -1=not attempted)\n"
+             "Manual search devices: %d; DS18B20 count: %d\n"
+             "Supply: %.1f C (present=%d); return: %.1f C (present=%d)\n"
+             "DS18B20 address 1: %02X%02X%02X%02X%02X%02X%02X%02X (valid=%d)\n"
+             "DS18B20 address 2: %02X%02X%02X%02X%02X%02X%02X%02X (valid=%d)\n\n",
+             sw_version.c_str(), build_date.c_str(), build_time.c_str(), (int)esp_reset_reason(),
+             (unsigned int)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+             (unsigned int)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT),
+             activeDisplay == DISPLAY_ST7789 ? "ST7789" : activeDisplay == DISPLAY_ST7796 ? "ST7796" :
+                 activeDisplay == DISPLAY_ILI9488 ? "ILI9488" : "ILI9341",
+             dispW(), dispH(), sensorName.c_str(), currentRoomTemperature(), currentHumidity,
+             ld2410Connected, (int)WiFi.status(), mqttEnabled, mqttClient.connected(), weatherSource, weather.isDataValid(),
+             ONEWIRE_PIN, pinStateAfterConfig, pinStateAfterOneWire, presence,
+             oneWireResetResults[0], oneWireResetResults[1], oneWireResetResults[2], oneWireResetResults[3], oneWireResetResults[4],
+             manualDeviceCount, ds18b20Count, tempC, ds18b20SensorPresent, returnTempC, ds18b20ReturnSensorPresent,
+             ds18b20Address1[0], ds18b20Address1[1], ds18b20Address1[2], ds18b20Address1[3],
+             ds18b20Address1[4], ds18b20Address1[5], ds18b20Address1[6], ds18b20Address1[7], ds18b20Address1Valid,
+             ds18b20Address2[0], ds18b20Address2[1], ds18b20Address2[2], ds18b20Address2[3],
+             ds18b20Address2[4], ds18b20Address2[5], ds18b20Address2[6], ds18b20Address2[7], ds18b20Address2Valid);
+    bool haveBootLock = debugBufferMutex && xSemaphoreTake(debugBufferMutex, portMAX_DELAY) == pdTRUE;
+    strlcpy(bootSummary, summary, sizeof(bootSummary));
+    if (haveBootLock) {
+        xSemaphoreGive(debugBufferMutex);
+    }
     
     if (ds18b20SensorPresent) {
         debugLog("DS18B20 supply sensor detected\n");
@@ -1769,6 +1861,7 @@ void setup()
     debugLog("[BOOT] Debug console available at /debug\n");
     debugLog("[BOOT] System Version %s\n", sw_version.c_str());
     debugLog("[BOOT] Hostname: %s\n", hostname.c_str());
+    saveBootLog();
     
     // Play startup tone to indicate setup is complete
     buzzerStartupTone();
@@ -1913,14 +2006,19 @@ void loop()
     // If in WiFi setup mode, skip the normal display updates and sensor readings
     if (inWiFiSetupMode) {
         // Only minimal processing in WiFi setup mode - no delays for maximum touch responsiveness
+        haApiServiceTick();
         return;
     }
 
     // If in Settings UI, pause normal loop to keep touch responsive
     if (inSettingsMenu) {
         settingsLoopTick();
+        haApiServiceTick();
         return;
     }
+
+    // Apply queued Home Assistant API / web control requests
+    haApiLoop();
 
     // The rest of the loop function only runs when NOT in WiFi/setup/settings modes
     // Sensor reading now handled by background task on core 1
@@ -1986,13 +2084,13 @@ void loop()
     if (currentTime - lastDebugOutput > 5000) {
         lastDebugOutput = currentTime;
         debugLog("[DEBUG] Temp=%.1f H=%.1f Sleep=%d SleepTime=%lu\n",
-                 currentTemp, currentHumidity, displayIsAsleep,
+                 currentRoomTemperature(), currentHumidity, displayIsAsleep,
                  currentTime - lastInteractionTime);
     }
     // Periodic display updates - now called from main loop for thread safety with TFT library
     if (currentTime - lastDisplayUpdateTime > displayUpdateInterval)
     {
-        updateDisplay(currentTemp, currentHumidity);
+        updateDisplay(currentRoomTemperature(), currentHumidity);
         lastDisplayUpdateTime = currentTime;
     }
 
@@ -2041,7 +2139,7 @@ void loop()
     // Control relays more frequently for immediate response to setting changes
     static unsigned long lastRelayControlTime = 0;
     if (currentTime - lastRelayControlTime > 1000) { // Control relays every 1 second
-        controlRelays(currentTemp);
+        controlRelays(currentRoomTemperature());
         lastRelayControlTime = currentTime;
     }
 
@@ -2577,14 +2675,8 @@ void handleButtonPress(uint16_t x, uint16_t y)
     // Shower mode toggle - touch the set temp area (center display)
     debugLog("[DEBUG] Touch: x=%d, y=%d, showerModeEnabled=%d\n", x, y, showerModeEnabled);
     if (showerModeEnabled && x > 60 && x < 260 && y > 100 && y < 140) {
-        showerModeActive = !showerModeActive;
-        if (showerModeActive) {
-            showerModeStartTime = millis();
-            debugLog("[SHOWER MODE] Activated - duration %d minutes\n", showerModeDuration);
-        } else {
-            debugLog("[SHOWER MODE] Deactivated\n");
-        }
-        updateDisplay(currentTemp, currentHumidity);
+        applyShowerMode(!showerModeActive);
+        updateDisplay(currentRoomTemperature(), currentHumidity);
         sendMQTTData();
         return;
     }
@@ -2604,114 +2696,47 @@ void handleButtonPress(uint16_t x, uint16_t y)
         if (!showSetTempOnMainDisplay || millis() >= showSetTempUntil) {
             showSetTempOnMainDisplay = true;
             showSetTempUntil = millis() + SETPOINT_DISPLAY_TIMEOUT_MS;
-            updateDisplay(currentTemp, currentHumidity);
+            updateDisplay(currentRoomTemperature(), currentHumidity);
             return;
         }
 
         showSetTempUntil = millis() + SETPOINT_DISPLAY_TIMEOUT_MS;
 
-        // Enable and persist schedule override when manually adjusting temperature while schedule is active
-        if (scheduleEnabled && !scheduleOverride) {
-            scheduleOverride = true;
-            overrideEndTime = millis() + (scheduleOverrideDuration * 60000UL);
-            debugLog("SCHEDULE: Override enabled due to manual temperature adjustment\n");
+        SetpointTarget target;
+        if (setpointTargetForMode(thermostatMode, target) &&
+            applySetpoint(target, setpointRef(target) + 0.5f)) {
+            publishLegacySetpointTopic(target);
+            // Single atomic save of all settings (including any schedule override)
+            saveSettings();
+            sendMQTTData();
         }
-        
-        if (thermostatMode == "heat")
-        {
-            setTempHeat += 0.5;
-            if (setTempHeat > 95) setTempHeat = 95;
-            if (setTempHeat < 50) setTempHeat = 50;
-            if (thermostatMode == "auto" && setTempCool - setTempHeat < tempDifferential)
-            {
-                setTempCool = setTempHeat + tempDifferential;
-                if (!handlingMQTTMessage) mqttClient.publish("thermostat/setTempCool", String(setTempCool).c_str(), true);
-            }
-            if (!handlingMQTTMessage) mqttClient.publish("thermostat/setTempHeat", String(setTempHeat).c_str(), true);
-        }
-        else if (thermostatMode == "cool")
-        {
-            setTempCool += 0.5;
-            if (setTempCool > 95) setTempCool = 95;
-            if (setTempCool < 50) setTempCool = 50;
-            if (thermostatMode == "auto" && setTempCool - setTempHeat < tempDifferential)
-            {
-                setTempHeat = setTempCool - tempDifferential;
-                if (!handlingMQTTMessage) mqttClient.publish("thermostat/setTempHeat", String(setTempHeat).c_str(), true);
-            }
-            if (!handlingMQTTMessage) mqttClient.publish("thermostat/setTempCool", String(setTempCool).c_str(), true);
-        }
-        else if (thermostatMode == "auto")
-        {
-            setTempAuto += 0.5;
-            if (setTempAuto > 95) setTempAuto = 95;
-            if (setTempAuto < 50) setTempAuto = 50;
-            if (!handlingMQTTMessage) mqttClient.publish("thermostat/setTempAuto", String(setTempAuto).c_str(), true);
-        }
-        // Single atomic save of all settings (including schedule override if set above)
-        saveSettings();
-        sendMQTTData();
         // Update display immediately for better responsiveness
-        updateDisplay(currentTemp, currentHumidity);
+        updateDisplay(currentRoomTemperature(), currentHumidity);
     }
     else if (x > 0 && x < 45 && y > 195 && y < 245) // "-" button with slightly increased touch area
     {
         if (!showSetTempOnMainDisplay || millis() >= showSetTempUntil) {
             showSetTempOnMainDisplay = true;
             showSetTempUntil = millis() + SETPOINT_DISPLAY_TIMEOUT_MS;
-            updateDisplay(currentTemp, currentHumidity);
+            updateDisplay(currentRoomTemperature(), currentHumidity);
             return;
         }
 
         showSetTempUntil = millis() + SETPOINT_DISPLAY_TIMEOUT_MS;
 
-        // Enable and persist schedule override when manually adjusting temperature while schedule is active
-        if (scheduleEnabled && !scheduleOverride) {
-            scheduleOverride = true;
-            overrideEndTime = millis() + (scheduleOverrideDuration * 60000UL);
-            debugLog("SCHEDULE: Override enabled due to manual temperature adjustment\n");
+        SetpointTarget target;
+        if (setpointTargetForMode(thermostatMode, target) &&
+            applySetpoint(target, setpointRef(target) - 0.5f)) {
+            publishLegacySetpointTopic(target);
+            // Single atomic save of all settings (including any schedule override)
+            saveSettings();
+            sendMQTTData();
         }
-        
-        if (thermostatMode == "heat")
-        {
-            setTempHeat -= 0.5;
-            if (setTempHeat > 95) setTempHeat = 95;
-            if (setTempHeat < 50) setTempHeat = 50;
-            if (thermostatMode == "auto" && setTempCool - setTempHeat < tempDifferential)
-            {
-                setTempCool = setTempHeat + tempDifferential;
-                if (!handlingMQTTMessage) mqttClient.publish("thermostat/setTempCool", String(setTempCool).c_str(), true);
-            }
-            if (!handlingMQTTMessage) mqttClient.publish("thermostat/setTempHeat", String(setTempHeat).c_str(), true);
-        }
-        else if (thermostatMode == "cool")
-        {
-            setTempCool -= 0.5;
-            if (setTempCool > 95) setTempCool = 95;
-            if (setTempCool < 50) setTempCool = 50;
-            if (thermostatMode == "auto" && setTempCool - setTempHeat < tempDifferential)
-            {
-                setTempHeat = setTempCool - tempDifferential;
-                if (!handlingMQTTMessage) mqttClient.publish("thermostat/setTempHeat", String(setTempHeat).c_str(), true);
-            }
-            if (!handlingMQTTMessage) mqttClient.publish("thermostat/setTempCool", String(setTempCool).c_str(), true);
-        }
-        else if (thermostatMode == "auto")
-        {
-            setTempAuto -= 0.5;
-            if (setTempAuto > 95) setTempAuto = 95;
-            if (setTempAuto < 50) setTempAuto = 50;
-            if (!handlingMQTTMessage) mqttClient.publish("thermostat/setTempAuto", String(setTempAuto).c_str(), true);
-        }
-        // Single atomic save of all settings (including schedule override if set above)
-        saveSettings();
-        sendMQTTData();
         // Update display immediately for better responsiveness
-        updateDisplay(currentTemp, currentHumidity);
+        updateDisplay(currentRoomTemperature(), currentHumidity);
     }
     else if (x > 125 && x < 195 && y > 195 && y < 245) // Mode button with slightly increased touch area
     {
-        String oldMode = thermostatMode;
         String newMode = "auto"; // Default next mode
         
         // Determine next mode
@@ -2730,39 +2755,28 @@ void handleButtonPress(uint16_t x, uint16_t y)
         bool delayElapsed = (currentTime - lastModeSwitchTime >= MODE_SWITCH_DELAY_MS);
         
         if (isSwitchingToOff || delayElapsed) {
-            thermostatMode = newMode;
-            lastModeSwitchTime = currentTime;
-            debugLog("[DEBUG] Mode switched: %s -> %s (delay_ok=%d)\n", oldMode.c_str(), thermostatMode.c_str(), (isSwitchingToOff || delayElapsed));
-            
+            applyThermostatMode(newMode);
             saveSettings();
             sendMQTTData();
-            // Immediately update relays to reflect mode change
-            controlRelays(currentTemp);
             // Update display after relays for accurate indicators
-            updateDisplay(currentTemp, currentHumidity);
-            setDisplayUpdateFlag(); // Option C: Request display update
+            updateDisplay(currentRoomTemperature(), currentHumidity);
         } else {
             debugLog("[DEBUG] Mode switch blocked: %s (too soon, need to wait %lu ms)\n", newMode.c_str(), MODE_SWITCH_DELAY_MS - (currentTime - lastModeSwitchTime));
         }
     }
     else if (x > 195 && x < 265 && y > 195 && y < 245) // Fan button with slightly increased touch area
     {
-        // Change fan mode
-        String oldMode = fanMode;
+        String newFanMode = "auto";
         if (fanMode == "auto")
-            fanMode = "on";
+            newFanMode = "on";
         else if (fanMode == "on")
-            fanMode = "cycle";
-        else
-            fanMode = "auto";
+            newFanMode = "cycle";
 
-        debugLog("[FAN] Fan mode changed: %s -> %s\n", oldMode.c_str(), fanMode.c_str());
+        applyFanMode(newFanMode);
         saveSettings();
         sendMQTTData();
-        // Immediately update relays to reflect fan mode change
-        controlRelays(currentTemp);
         // Update display after relays for accurate indicators
-        updateDisplay(currentTemp, currentHumidity);
+        updateDisplay(currentRoomTemperature(), currentHumidity);
     }
 }
 
@@ -3283,131 +3297,52 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
 
     if (String(topic) == modeSetTopic)
     {
-        // Accept only supported HVAC modes from MQTT command topic.
-        bool validMode = (message == "off" || message == "heat" || message == "cool" || message == "auto");
-        if (!validMode) {
+        if (!isValidThermostatMode(message)) {
             debugLog("Ignored invalid thermostat mode from MQTT: %s\n", message.c_str());
         }
-        else if (message != thermostatMode)
+        else if (applyThermostatMode(message))
         {
-            thermostatMode = message;
-            debugLog("Updated thermostat mode to: %s\n", thermostatMode.c_str());
             settingsNeedSaving = true;
-            controlRelays(currentTemp); // Apply changes to relays
-            setDisplayUpdateFlag(); // Option C: Request display update
         }
     }
     else if (String(topic) == fanModeSetTopic)
     {
-        if (message != fanMode)
+        if (!isValidFanMode(message)) {
+            debugLog("Ignored invalid fan mode from MQTT: %s\n", message.c_str());
+        }
+        else if (applyFanMode(message))
         {
-            fanMode = message;
-            debugLog("Updated fan mode to: %s\n", fanMode.c_str());
             settingsNeedSaving = true;
-            controlRelays(currentTemp); // Apply changes to relays
         }
     }
     else if (String(topic) == tempSetTopic)
     {
-        float newTargetTemp = constrain(message.toFloat(), 50.0f, 95.0f);
-        bool tempChanged = false;
-        if (thermostatMode == "heat" && newTargetTemp != setTempHeat)
+        if (applyActiveSetpoint(message.toFloat()))
         {
-            setTempHeat = newTargetTemp;
-            debugLog("Updated heating target temperature to: %.1f\n", setTempHeat);
             settingsNeedSaving = true;
-            tempChanged = true;
         }
-        else if (thermostatMode == "cool" && newTargetTemp != setTempCool)
-        {
-            setTempCool = newTargetTemp;
-            debugLog("Updated cooling target temperature to: %.1f\n", setTempCool);
-            settingsNeedSaving = true;
-            tempChanged = true;
-        }
-        else if (thermostatMode == "auto" && newTargetTemp != setTempAuto)
-        {
-            setTempAuto = newTargetTemp;
-            debugLog("Updated auto target temperature to: %.1f\n", setTempAuto);
-            settingsNeedSaving = true;
-            tempChanged = true;
-        }
-        
-        // If schedule is enabled and not overridden, trigger a temporary override and persist it
-        if (tempChanged && scheduleEnabled && !scheduleOverride) {
-            scheduleOverride = true;
-            overrideEndTime = millis() + (scheduleOverrideDuration * 60000UL);
-            debugLog("SCHEDULE: MQTT temperature change triggered override\n");
-            scheduleNeedsSaving = true;
-        }
-        controlRelays(currentTemp); // Apply changes to relays
     }
     else if (String(topic) == showerModeSetTopic)
     {
-        if (showerModeEnabled) {
-            // Only allow toggle if shower mode is enabled
-            if (message == "ON" || message == "on") {
-                if (!showerModeActive) {
-                    showerModeActive = true;
-                    showerModeStartTime = millis();
-                    debugLog("[SHOWER MODE] Activated via MQTT\n");
-                    updateDisplay(currentTemp, currentHumidity);
-                    sendMQTTData(); // Publish state back to HA
-                }
-            } else if (message == "OFF" || message == "off") {
-                if (showerModeActive) {
-                    showerModeActive = false;
-                    debugLog("[SHOWER MODE] Deactivated via MQTT\n");
-                    updateDisplay(currentTemp, currentHumidity);
-                    sendMQTTData(); // Publish state back to HA
-                }
-            }
+        bool requested = (message == "ON" || message == "on");
+        if ((requested || message == "OFF" || message == "off") && applyShowerMode(requested)) {
+            updateDisplay(currentRoomTemperature(), currentHumidity);
+            sendMQTTData(); // Publish state back to HA
         }
     }
     else if (String(topic) == scheduleEnabledSetTopic)
     {
         bool newScheduleEnabled = (message == "ON" || message == "on" || message == "1");
-        if (newScheduleEnabled != scheduleEnabled) {
-            scheduleEnabled = newScheduleEnabled;
-            debugLog("SCHEDULE: Via MQTT, enabled=%s\n", scheduleEnabled ? "true" : "false");
-            if (!scheduleEnabled) {
-                // Disable override when schedule is disabled
-                scheduleOverride = false;
-                overrideEndTime = 0;
-                activePeriod = "manual";
-            }
+        if (applyScheduleEnabled(newScheduleEnabled)) {
             scheduleNeedsSaving = true;
             sendMQTTData(); // Publish updated state back to HA
         }
     }
     else if (String(topic) == scheduleOverrideSetTopic)
     {
-        if (scheduleEnabled) {
-            if (message == "resume") {
-                if (scheduleOverride) {
-                    scheduleOverride = false;
-                    overrideEndTime = 0;
-                    debugLog("SCHEDULE: Via MQTT, override resumed (schedule active)\n");
-                    scheduleNeedsSaving = true;
-                    sendMQTTData();
-                }
-            } else if (message == "temporary") {
-                if (!scheduleOverride) {
-                    scheduleOverride = true;
-                    overrideEndTime = millis() + (scheduleOverrideDuration * 60000UL);
-                    debugLog("SCHEDULE: Via MQTT, override activated (temporary - 2 hours)\n");
-                    scheduleNeedsSaving = true;
-                    sendMQTTData();
-                }
-            } else if (message == "permanent") {
-                if (!scheduleOverride) {
-                    scheduleOverride = true;
-                    overrideEndTime = 0; // Permanent until manually disabled
-                    debugLog("SCHEDULE: Via MQTT, override activated (permanent)\n");
-                    scheduleNeedsSaving = true;
-                    sendMQTTData();
-                }
-            }
+        if (applyScheduleOverride(message)) {
+            scheduleNeedsSaving = true;
+            sendMQTTData();
         }
     }
     else if (String(topic) == scheduleSetTopic)
@@ -3448,7 +3383,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
                 }
                 
                 if (doc.containsKey("heat")) {
-                    float newHeat = doc["heat"];
+                    float newHeat = clampSetpoint(doc["heat"].as<float>());
                     if (newHeat != targetPeriod->heatTemp) {
                         targetPeriod->heatTemp = newHeat;
                         changed = true;
@@ -3456,7 +3391,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
                 }
                 
                 if (doc.containsKey("cool")) {
-                    float newCool = doc["cool"];
+                    float newCool = clampSetpoint(doc["cool"].as<float>());
                     if (newCool != targetPeriod->coolTemp) {
                         targetPeriod->coolTemp = newCool;
                         changed = true;
@@ -3464,7 +3399,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
                 }
                 
                 if (doc.containsKey("auto")) {
-                    float newAuto = doc["auto"];
+                    float newAuto = clampSetpoint(doc["auto"].as<float>());
                     if (newAuto != targetPeriod->autoTemp) {
                         targetPeriod->autoTemp = newAuto;
                         changed = true;
@@ -3491,20 +3426,9 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
                     scheduleNeedsSaving = true;
                     debugLog("SCHEDULE: Via MQTT, updated day %d (array index %d) %s period\n", mqttDay, day, period.c_str());
                     
-                    // If schedule is enabled and not overridden, reapply to take effect immediately
-                    if (scheduleEnabled && !scheduleOverride) {
-                        time_t now;
-                        struct tm timeinfo;
-                        time(&now);
-                        localtime_r(&now, &timeinfo);
-                        int currentDay = (timeinfo.tm_wday + 6) % 7; // Convert Sunday=0 to Monday=0
-                        
-                        if (currentDay == day) {
-                            // Current day was modified, reapply schedule
-                            bool isDayPeriod = (period == "day");
-                            applySchedule(day, isDayPeriod);
-                            updateDisplay(currentTemp, currentHumidity);
-                        }
+                    // Re-evaluate so edits to the running period take effect immediately
+                    if (day == getCurrentDayOfWeek()) {
+                        reapplyCurrentSchedulePeriod();
                     }
                     
                     sendMQTTData(); // Publish updated schedule state
@@ -3522,7 +3446,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length)
         debugLog("Saving settings changed via MQTT\n");
         saveSettings();
         // Update display immediately when settings change via MQTT
-        updateDisplay(currentTemp, currentHumidity);
+        updateDisplay(currentRoomTemperature(), currentHumidity);
         
         // Set flag for immediate MQTT feedback to Home Assistant
         mqttFeedbackNeeded = true;
@@ -3542,6 +3466,7 @@ void sendMQTTData()
     if (mqttClient.connected())
     {
         // Publish current temperature
+        const float currentTemp = currentRoomTemperature();
         if (!isnan(currentTemp) && currentTemp != mqttLastTemp)
         {
             String currentTempTopic = hostname + "/current_temperature";
@@ -3940,7 +3865,30 @@ void updateBackupHeatState(bool heatDemandActive, float currentTemp)
     }
 }
 
-void controlRelays(float currentTemp)
+enum class TemperatureDemand { None, Heat, Cool };
+
+struct TemperatureStartDelay {
+    TemperatureDemand pending = TemperatureDemand::None;
+    uint32_t since = 0;
+    uint32_t lastSample = 0;
+
+    bool ready(TemperatureDemand demand, uint32_t now, bool freshSample) {
+        constexpr uint32_t delayMs = 30000;
+        // The one-second relay check can cancel demand, but a cached reading
+        // must not confirm a start while the sensor task is stalled or retrying.
+        if (demand != pending || now - lastSample >= delayMs)
+            pending = TemperatureDemand::None;
+        if (demand == TemperatureDemand::None || !freshSample) return false;
+        lastSample = now;
+        if (pending == TemperatureDemand::None) {
+            pending = demand;
+            since = now;
+        }
+        return now - since >= delayMs;
+    }
+};
+
+void controlRelays(float currentTemp, bool freshRoomSample)
 {
     // Take mutex to prevent concurrent access from multiple cores
     if (xSemaphoreTake(controlRelaysMutex, pdMS_TO_TICKS(100)) != pdTRUE) {
@@ -3989,6 +3937,19 @@ void controlRelays(float currentTemp)
     static String prevThermostatMode = "";
     static float prevTemp = 0.0;
     
+    static TemperatureStartDelay startDelay;
+    const bool autoMode = thermostatMode == "auto";
+    const bool heatDemand = (autoMode || thermostatMode == "heat") &&
+        currentTemp < (autoMode ? setTempAuto - autoTempSwing : setTempHeat - tempSwing);
+    const bool coolDemand = (autoMode || thermostatMode == "cool") &&
+        currentTemp > (autoMode ? setTempAuto + autoTempSwing : setTempCool + tempSwing);
+    TemperatureDemand startDemand = TemperatureDemand::None;
+    if (heatDemand && !heatingOn && !(autoMode && coolingOn) && !(thermostatMode == "heat" && showerModeActive))
+        startDemand = TemperatureDemand::Heat;
+    else if (coolDemand && !coolingOn && !(autoMode && heatingOn))
+        startDemand = TemperatureDemand::Cool;
+    const bool startReady = startDelay.ready(startDemand, millis(), freshRoomSample);
+
     // Check if temperature reading is valid
     if (isnan(currentTemp)) {
         debugLog("WARNING: Invalid temperature reading, skipping relay control\n");
@@ -4073,7 +4034,7 @@ void controlRelays(float currentTemp)
             debugLog("[DEBUG] Heat check: %.1f < %.1f? %s\n", 
                          currentTemp, (setTempHeat - tempSwing), 
                          (currentTemp < (setTempHeat - tempSwing)) ? "YES" : "NO");
-            if (currentTemp < (setTempHeat - tempSwing))
+            if (heatDemand && (heatingOn || startReady))
             {
                 // Call activateHeating on every pass so stage 2 escalation can fire
                 // after stage1MinRuntime elapses (guarded internally by !stage1Active /
@@ -4082,7 +4043,7 @@ void controlRelays(float currentTemp)
                     debugLog("[HVAC] HEAT ACTIVATED: %.1f < %.1f (setpoint-swing)\n", 
                              currentTemp, (setTempHeat - tempSwing));
                 }
-                activateHeating();
+                activateHeating(currentTemp);
             }
             // Only turn off if above setpoint (hysteresis)
             else if (currentTemp >= setTempHeat)
@@ -4123,7 +4084,7 @@ void controlRelays(float currentTemp)
         bool humidityDrivenCooling = false;
         
         // Temperature-based cooling (primary)
-        if (currentTemp > (setTempCool + tempSwing)) {
+        if (coolDemand && (coolingOn || startReady)) {
             shouldCool = true;
             debugLog("[DEBUG] Temperature trigger: %.1f > %.1f\n", currentTemp, (setTempCool + tempSwing));
         }
@@ -4145,7 +4106,7 @@ void controlRelays(float currentTemp)
             if (!coolingOn) {
                 debugLog("[HVAC] COOL ACTIVATED: temperature or humidity override\n");
             }
-            activateCooling();
+            activateCooling(currentTemp);
         }
         // Only turn off if below setpoint (hysteresis) AND not in EU humidity dehumidification
         else if ((currentTemp < setTempCool) && 
@@ -4187,7 +4148,7 @@ void controlRelays(float currentTemp)
             } else {
                 debugLog("[DEBUG] Auto cooling HOLD: temp=%.1f, setpoint=%.1f, humidityDemand=%d\n",
                          currentTemp, setTempAuto, humidityDemand ? 1 : 0);
-                activateCooling();
+                activateCooling(currentTemp);
             }
         }
         else if (heatingOn) {
@@ -4197,27 +4158,27 @@ void controlRelays(float currentTemp)
                 turnOffAllRelays();
             } else {
                 debugLog("[DEBUG] Auto heating HOLD: temp=%.1f, setpoint=%.1f\n", currentTemp, setTempAuto);
-                activateHeating();
+                activateHeating(currentTemp);
             }
         }
-        else if (currentTemp > autoCoolOnThreshold) {
+        else if (coolDemand && startReady) {
             euHumidityDemandActive = false;
             debugLog("[DEBUG] Auto cooling ON threshold crossed: %.1f > %.1f\n",
                      currentTemp, autoCoolOnThreshold);
-            activateCooling();
+            activateCooling(currentTemp);
         }
-        else if (currentTemp < autoHeatOnThreshold) {
+        else if (heatDemand && startReady) {
             euHumidityDemandActive = false;
             debugLog("[DEBUG] Auto heating ON threshold crossed: %.1f < %.1f\n",
                      currentTemp, autoHeatOnThreshold);
-            activateHeating();
+            activateHeating(currentTemp);
         }
         // EU Humidity-based dehumidification (supplementary in auto mode while idle)
         else if (thermostatRegion == "EU" && euHumidityControlEnabled && currentHumidity > euHumiditySetpoint) {
             euHumidityDemandActive = true;
             debugLog("[DEBUG] Auto mode EU humidity dehumidification: %.1f%% > %.1f%%\n",
                      currentHumidity, euHumiditySetpoint);
-            activateCooling();
+            activateCooling(currentTemp);
         }
         else {
             euHumidityDemandActive = false;
@@ -4338,7 +4299,7 @@ void turnOffAllRelays()
     setDisplayUpdateFlag();
 }
 
-void activateHeating() {
+void activateHeating(float currentTemp) {
     debugLog("[DEBUG] activateHeating() ENTRY: stage1Active=%d, stage2Active=%d\n", stage1Active, stage2Active);
     
     // Hydronic boiler safety interlock - prevent heating if boiler water is too cold
@@ -4467,7 +4428,7 @@ void activateHeating() {
     setDisplayUpdateFlag(); // Option C: Request display update
 }
 
-void activateCooling()
+void activateCooling(float currentTemp)
 {
     debugLog("[DEBUG] activateCooling() ENTRY: stage1Active=%d, stage2Active=%d\n", stage1Active, stage2Active);
     bool euHumidityRelayMode = (thermostatRegion == "EU" && euHumidityControlEnabled && euHumidityDemandActive);
@@ -4686,9 +4647,35 @@ void controlFanSchedule()
 
 void handleWebRequests()
 {
+    auto sendStaticAsset = [](AsyncWebServerRequest *request, const char *content,
+                              const char *openingTag, const char *closingTag, const char *contentType) {
+        const char *start = strstr(content, openingTag);
+        if (start) {
+            start += strlen(openingTag);
+        }
+        const char *end = start ? strstr(start, closingTag) : nullptr;
+        if (!end) {
+            request->send(500, "text/plain", "Asset unavailable");
+            return;
+        }
+        AsyncWebServerResponse *response = request->beginResponse_P(
+            200, contentType, reinterpret_cast<const uint8_t *>(start), end - start);
+        response->addHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+        request->send(response);
+    };
+    server.on("/assets/thermostat.css", HTTP_GET, [sendStaticAsset](AsyncWebServerRequest *request) {
+        sendStaticAsset(request, CSS_STYLES, "<style>", "</style>", "text/css");
+    });
+    server.on("/assets/thermostat.js", HTTP_GET, [sendStaticAsset](AsyncWebServerRequest *request) {
+        sendStaticAsset(request, JAVASCRIPT_CODE, "<script>", "</script>", "application/javascript");
+    });
+
     server.on("/", HTTP_GET, [](AsyncWebServerRequest *request)
     {
-        String html = generateStatusPage(currentTemp, currentHumidity, hydronicTemp, hydronicReturnTemp,
+        debugLog("[WEB PAGE] Before generation: free=%u largest=%u\n",
+                 (unsigned int)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        String html = generateStatusPage(currentRoomTemperature(), currentHumidity, hydronicTemp, hydronicReturnTemp,
                                        thermostatMode, fanMode, version_info, hostname, 
                                        useFahrenheit, hydronicHeatingEnabled,
                                        HEAT_RELAY_1_PIN, HEAT_RELAY_2_PIN, COOL_RELAY_1_PIN, 
@@ -4717,7 +4704,23 @@ void handleWebRequests()
                                        weatherSource, owmApiKey, owmCity, owmState, owmCountry,
                                        haUrl, haToken, haEntityId, weatherUpdateInterval,
                                        weather.getData());
-        AsyncWebServerResponse *response = request->beginResponse(200, "text/html", html);
+                        debugLog("[WEB PAGE] Generated: bytes=%u free=%u largest=%u\n", (unsigned int)html.length(),
+                             (unsigned int)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                             (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        auto page = std::make_shared<String>(std::move(html));
+        AsyncWebServerResponse *response = request->beginResponse("text/html", page->length(),
+            [page](uint8_t *buffer, size_t maxLength, size_t index) -> size_t {
+                if (index >= page->length()) {
+                    return 0;
+                }
+                size_t remaining = page->length() - index;
+                size_t length = remaining < maxLength ? remaining : maxLength;
+                memcpy(buffer, page->c_str() + index, length);
+                return length;
+            });
+        debugLog("[WEB PAGE] After response allocation: free=%u largest=%u\n",
+                             (unsigned int)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                             (unsigned int)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
         response->addHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
         response->addHeader("Pragma", "no-cache");
         response->addHeader("Expires", "0");
@@ -4749,21 +4752,15 @@ void handleWebRequests()
               {
         bool tempChanged = false;
         if (request->hasParam("setTempHeat", true)) {
-            setTempHeat = request->getParam("setTempHeat", true)->value().toFloat();
-            if (setTempHeat < 50) setTempHeat = 50;
-            if (setTempHeat > 95) setTempHeat = 95;
+            setTempHeat = clampSetpoint(request->getParam("setTempHeat", true)->value().toFloat());
             tempChanged = true;
         }
         if (request->hasParam("setTempCool", true)) {
-            setTempCool = request->getParam("setTempCool", true)->value().toFloat();
-            if (setTempCool < 50) setTempCool = 50;
-            if (setTempCool > 95) setTempCool = 95;
+            setTempCool = clampSetpoint(request->getParam("setTempCool", true)->value().toFloat());
             tempChanged = true;
         }
         if (request->hasParam("setTempAuto", true)) {
-            setTempAuto = request->getParam("setTempAuto", true)->value().toFloat();
-            if (setTempAuto < 50) setTempAuto = 50;
-            if (setTempAuto > 95) setTempAuto = 95;
+            setTempAuto = clampSetpoint(request->getParam("setTempAuto", true)->value().toFloat());
             tempChanged = true;
         }
         
@@ -4794,6 +4791,8 @@ void handleWebRequests()
             fanRelayNeededHeat = false;
             fanRelayNeededCool = false;
         }
+        // The offset field was rendered in the unit in effect before this submit.
+        const bool offsetFormInFahrenheit = useFahrenheit;
         if (request->hasParam("useFahrenheit", true)) {
             useFahrenheit = request->getParam("useFahrenheit", true)->value() == "on";
         }
@@ -4848,7 +4847,12 @@ void handleWebRequests()
             }
         }
         if (request->hasParam("hostname", true)) {
-            hostname = request->getParam("hostname", true)->value(); // Ensure hostname is updated correctly
+            String newHostname = request->getParam("hostname", true)->value();
+            if (newHostname != hostname) haApiRequestMdnsRestart();
+            hostname = newHostname; // Ensure hostname is updated correctly
+        }
+        if (request->hasParam("haApiPresent", true)) {
+            haApiSetEnabled(request->hasParam("haApiEnabled", true));
         }
         if (request->hasParam("clockFormat", true)) {
             use24HourClock = request->getParam("clockFormat", true)->value() == "24";
@@ -4942,9 +4946,8 @@ void handleWebRequests()
         enforceEUHumidityRelayConflicts();
         
         if (request->hasParam("tempOffset", true)) {
-            tempOffset = request->getParam("tempOffset", true)->value().toFloat();
-            // Constrain to reasonable range (-10°C to +10°C)
-            tempOffset = constrain(tempOffset, -10.0, 10.0);
+            const float offset = request->getParam("tempOffset", true)->value().toFloat();
+            tempOffset = constrain(offsetFormInFahrenheit ? offset / 1.8f : offset, -10.0f, 10.0f);
         }
         if (request->hasParam("humidityOffset", true)) {
             humidityOffset = request->getParam("humidityOffset", true)->value().toFloat();
@@ -5083,7 +5086,7 @@ void handleWebRequests()
     server.on("/temperature", HTTP_GET, [](AsyncWebServerRequest *request)
               {
         // Use filtered temperature from sensor task instead of raw reading
-        String response = "{\"temperature\": \"" + String(currentTemp) + "\"}";
+        String response = "{\"temperature\": \"" + String(currentRoomTemperature()) + "\"}";
         request->send(200, "application/json", response); });
 
     server.on("/humidity", HTTP_GET, [](AsyncWebServerRequest *request)
@@ -5096,7 +5099,7 @@ void handleWebRequests()
 
     server.on("/status", HTTP_GET, [](AsyncWebServerRequest *request)
               {
-        String response = "{\"currentTemp\": \"" + String(currentTemp) + "\",";
+        String response = "{\"currentTemp\": \"" + String(currentRoomTemperature()) + "\",";
         response += "\"currentHumidity\": \"" + String(currentHumidity) + "\",";
         response += "\"setTempHeat\": \"" + String(setTempHeat) + "\",";
         response += "\"setTempCool\": \"" + String(setTempCool) + "\",";
@@ -5127,47 +5130,30 @@ void handleWebRequests()
         response += "\"hostname\": \"" + hostname + "\"}";
         request->send(200, "application/json", response); });
 
+    // Legacy form-encoded control endpoint. Applied on the main loop via the command queue.
     server.on("/control", HTTP_POST, [](AsyncWebServerRequest *request)
               {
-        bool tempChanged = false;
-        if (request->hasParam("setTempHeat", true)) {
-            setTempHeat = request->getParam("setTempHeat", true)->value().toFloat();
-            if (setTempHeat < 50) setTempHeat = 50;
-            if (setTempHeat > 95) setTempHeat = 95;
-            tempChanged = true;
-        }
-        if (request->hasParam("setTempCool", true)) {
-            setTempCool = request->getParam("setTempCool", true)->value().toFloat();
-            if (setTempCool < 50) setTempCool = 50;
-            if (setTempCool > 95) setTempCool = 95;
-            tempChanged = true;
-        }
-        if (request->hasParam("setTempAuto", true)) {
-            setTempAuto = request->getParam("setTempAuto", true)->value().toFloat();
-            if (setTempAuto < 50) setTempAuto = 50;
-            if (setTempAuto > 95) setTempAuto = 95;
-            tempChanged = true;
-        }
-        
-        // If schedule is enabled and not overridden, trigger and persist a temporary override
-        if (tempChanged && scheduleEnabled && !scheduleOverride) {
-            scheduleOverride = true;
-            overrideEndTime = millis() + (scheduleOverrideDuration * 60000UL);
-            debugLog("SCHEDULE: Web /control temperature change triggered override\n");
-            saveScheduleSettings();
+        JsonDocument doc;
+        const char* tempParams[][2] = {
+            {"setTempHeat", "target_temp_heat"}, {"setTempCool", "target_temp_cool"}, {"setTempAuto", "target_temp_auto"}};
+        for (auto& param : tempParams) {
+            if (request->hasParam(param[0], true)) {
+                doc[param[1]] = request->getParam(param[0], true)->value().toFloat();
+            }
         }
         if (request->hasParam("tempSwing", true)) {
-            tempSwing = request->getParam("tempSwing", true)->value().toFloat();
+            doc["temp_swing"] = request->getParam("tempSwing", true)->value().toFloat();
         }
         if (request->hasParam("thermostatMode", true)) {
-            thermostatMode = request->getParam("thermostatMode", true)->value();
+            doc["mode"] = request->getParam("thermostatMode", true)->value();
         }
         if (request->hasParam("fanMode", true)) {
-            fanMode = request->getParam("fanMode", true)->value();
+            doc["fan_mode"] = request->getParam("fanMode", true)->value();
         }
-
-        saveSettings();
-        sendMQTTData();
+        if (!haApiEnqueueJson(HA_QUEUE_LEGACY_CONTROL, doc)) {
+            request->send(503, "application/json", "{\"status\": \"busy\"}");
+            return;
+        }
         request->send(200, "application/json", "{\"status\": \"success\"}");
     });
 
@@ -5407,17 +5393,26 @@ void handleWebRequests()
         request->send(200, "text/plain", "Weather update forced");
     });
     
+    server.on("/bootlog-current", HTTP_GET, [](AsyncWebServerRequest *request) {
+        if (!bootLogFilesystemReady || !SPIFFS.exists("/boot-current.log")) {
+            request->send(404, "text/plain", "Current boot log unavailable");
+            return;
+        }
+        request->send(SPIFFS, "/boot-current.log", "text/plain");
+    });
+
+    server.on("/bootlog-previous", HTTP_GET, [](AsyncWebServerRequest *request) {
+        if (!bootLogFilesystemReady || !SPIFFS.exists("/boot-previous.log")) {
+            request->send(404, "text/plain", "Previous boot log unavailable");
+            return;
+        }
+        request->send(SPIFFS, "/boot-previous.log", "text/plain");
+    });
+
     // Debug log endpoint - returns JSON with recent serial output
     server.on("/api/debug", HTTP_GET, [](AsyncWebServerRequest *request) {
         String logOutput = getDebugLog();
-            const size_t MAX_JSON_DEBUG_BYTES = 8192;
-            if ((size_t)logOutput.length() > MAX_JSON_DEBUG_BYTES) {
-                logOutput.remove(0, logOutput.length() - MAX_JSON_DEBUG_BYTES);
-                int firstNewline = logOutput.indexOf('\n');
-                if (firstNewline >= 0 && firstNewline + 1 < logOutput.length()) {
-                    logOutput.remove(0, firstNewline + 1);
-                }
-            }
+        logOutput = getBootSummary() + logOutput;
         
             // Keep the legacy JSON endpoint lightweight so stale clients cannot force
             // a large escaped response allocation and crash the web task.
@@ -5448,10 +5443,12 @@ void handleWebRequests()
     // Debug plain text endpoint (simpler, easier to debug)
     server.on("/api/debug/plain", HTTP_GET, [](AsyncWebServerRequest *request) {
         String logOutput = getDebugLog();
-        AsyncWebServerResponse *response = request->beginResponse(200, "text/plain", logOutput);
+        AsyncResponseStream *response = request->beginResponseStream("text/plain");
         response->addHeader("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
         response->addHeader("Pragma", "no-cache");
         response->addHeader("Expires", "0");
+        response->print(getBootSummary());
+        response->print(logOutput);
         request->send(response);
     });
     
@@ -6064,6 +6061,8 @@ void saveSettings()
     preferences.putBool("fanRelayC", fanRelayNeededCool);
     preferences.putBool("useF", useFahrenheit);
     preferences.putBool("mqttEn", mqttEnabled);
+    preferences.putBool("haApiEn", haApiEnabled);
+    preferences.putString("haApiTok", haApiToken);
     preferences.putInt("fanMinHr", fanMinutesPerHour);
     preferences.putString("mqttSrv", mqttServer);
     preferences.putInt("mqttPrt", mqttPort);
@@ -6229,6 +6228,17 @@ void loadSettings()
     fanRelayNeededCool = getOrInitBool("fanRelayC", legacyFanRelayNeeded);
     useFahrenheit = getOrInitBool("useF", true);
     mqttEnabled = getOrInitBool("mqttEn", false);
+    {
+        String token = getOrInitString("haApiTok", "");
+        if (token.length() == HA_API_TOKEN_LENGTH) {
+            strlcpy(haApiToken, token.c_str(), sizeof(haApiToken));
+        } else {
+            haApiToken[0] = '\0';
+        }
+        haApiEnabled = false;
+        haApiSetEnabled(getOrInitBool("haApiEn", false));
+        if (token != haApiToken) preferences.putString("haApiTok", haApiToken); // persist a freshly generated token
+    }
     fanMinutesPerHour = getOrInitInt("fanMinHr", 15);
     mqttServer = getOrInitString("mqttSrv", "0.0.0.0");
     mqttPort = getOrInitInt("mqttPrt", 1883);
@@ -6305,9 +6315,9 @@ void loadSettings()
     debugLog("mqttServer: %s\n", mqttServer.c_str());
     debugLog("mqttPort: %d\n", mqttPort);
     debugLog("mqttUsername: %s\n", mqttUsername.c_str());
-    debugLog("mqttPassword: %s\n", mqttPassword.c_str());
+    debugLog("mqttPassword: %s\n", mqttPassword.isEmpty() ? "[NOT SET]" : "[SET]");
     debugLog("wifiSSID: %s\n", wifiSSID.c_str());
-    debugLog("wifiPassword: %s\n", wifiPassword.c_str());
+    debugLog("wifiPassword: %s\n", wifiPassword.isEmpty() ? "[NOT SET]" : "[SET]");
     debugLog("thermostatMode: %s\n", thermostatMode.c_str());
     debugLog("fanMode: %s\n", fanMode.c_str());
     debugLog("timeZone: %s\n", timeZone.c_str());
@@ -6535,6 +6545,8 @@ void restoreDefaultSettings()
     fanRelayNeededCool = false;
     useFahrenheit = true;
     mqttEnabled = false;
+    haApiSetEnabled(false);
+    haApiToken[0] = '\0';
     wifiSSID = "";
     wifiPassword = "";
     fanMinutesPerHour = 15;
@@ -6639,11 +6651,6 @@ void updateDisplayBrightness() {
         ledcWrite(PWM_CHANNEL, targetBrightness);
         lastAppliedBrightness = targetBrightness;
     }
-}
-
-// AHT20 sensor calibration functions
-float getCalibratedTemperature(float rawTemp) {
-    return rawTemp + tempOffset;
 }
 
 float getCalibratedHumidity(float rawHumidity) {
