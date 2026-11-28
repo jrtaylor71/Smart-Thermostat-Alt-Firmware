@@ -27,6 +27,11 @@ We use Stefan's hardware design and provide an enhanced firmware implementation 
 - **🔄 OTA Updates**: Over-the-air firmware updates with real-time progress tracking
 - **🔒 Factory Reset**: Built-in reset capability via boot button
 
+# HAAS Dash Card
+
+![dash1](img/haas_card1.png)
+![dash2](img/haas_card2.png)
+
 ## 🚀 Quick Start
 
 ![Hardware-Main-Display](img/KIMG20251201_111834902.JPG)
