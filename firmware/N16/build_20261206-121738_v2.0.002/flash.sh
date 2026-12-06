@@ -6,9 +6,9 @@
 PORT=/dev/ttyACM0
 SCRIPT_DIR="/home/jonnt/Documents/Smart-Thermostat-Alt-Firmware"
 
-BOOTLOADER_FILE="bootloader_v2.0.000_20261127-091244.bin"
-PARTITIONS_FILE="partitions_v2.0.000_20261127-091244.bin"
-FIRMWARE_FILE="firmware_v2.0.000_20261127-091244.bin"
+BOOTLOADER_FILE="smart-therm-alt-bootloader_v2.0.002_20261206-121738.bin"
+PARTITIONS_FILE="smart-therm-alt-partitions_v2.0.002_20261206-121738.bin"
+FIRMWARE_FILE="smart-therm-alt-firmware_v2.0.002_20261206-121738.bin"
 
 echo "[FLASH] Using port: "
 echo "[FLASH] Flashing ESP32-S3 from ELF file..."
